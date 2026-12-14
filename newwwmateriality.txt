@@ -343,3 +343,57 @@ errors_local_v2 = evaluate_materiality_predictions(
 # 5. Once approved, refit on 100% of labeled history and save artifact for batch scoring
 # hybrid_prod = HybridComplexityScorer(config=CONFIG).fit(df_raw)
 # joblib.dump(hybrid_prod, "method1_hybrid_complexity_v1.joblib")
+
+
+#$#######$$$$#######
+
+# Cell 15 – Accuracy & metrics on a sample of 1,000 alerts
+# Run after Cell 10 (needs `scored`, `evaluate`, `summary_metrics`). Alerts are sampled AFTER scoring,
+# so Global scores still use every record of each sampled alert.
+N_ALERTS, SEED, N_BOOT = 1000, 42, 500
+
+def sample_alerts(scored_df, n_alerts=N_ALERTS, seed=SEED):
+    labelled = scored_df[scored_df["TRUE_global"].notna() | scored_df["TRUE_local"].notna()]
+    keys = labelled["_alert_key"].unique()
+    pick = np.random.default_rng(seed).choice(keys, size=min(n_alerts, len(keys)), replace=False)
+    return scored_df[scored_df["_alert_key"].isin(pick)].copy()
+
+def alert_level_table(s):
+    """One row per alert for Global. True label = most severe label among the alert's records (conflicts are counted)."""
+    t = s.assign(_og=s["TRUE_global"].map(ORD))
+    a = t.groupby("_alert_key").agg(n_records=("_alert_key", "size"), true_ord=("_og", "max"), n_distinct_true=("TRUE_global", "nunique"),
+                                    complexity_global=("complexity_global", "first"), confidence_global=("confidence_global", "first"),
+                                    reason_global=("reason_global", "first"))
+    a["TRUE_global"] = a["true_ord"].map({v: k for k, v in ORD.items()})
+    return a
+
+def bootstrap_ci(frame, view, n_boot=N_BOOT, seed=SEED, group="_alert_key"):
+    """95% interval by resampling whole alerts (records of one alert are not independent)."""
+    f = frame[frame[f"TRUE_{view}"].notna()]
+    groups = {k: g.index.to_numpy() for k, g in f.groupby(group)}
+    keys, rng, rows = list(groups), np.random.default_rng(seed), []
+    for _ in range(n_boot):
+        idx = np.concatenate([groups[k] for k in rng.choice(keys, size=len(keys), replace=True)])
+        m = summary_metrics(f.loc[idx, f"TRUE_{view}"], f.loc[idx, f"complexity_{view}"])
+        rows.append([m["accuracy"], m["macro_f1"], m["QWK"], m["under_rated_%"]])
+    r = np.array(rows, dtype=float)
+    return pd.DataFrame({"low_2.5%": np.nanpercentile(r, 2.5, axis=0), "median": np.nanpercentile(r, 50, axis=0), "high_97.5%": np.nanpercentile(r, 97.5, axis=0)},
+                        index=["accuracy", "macro_f1", "QWK", "under_rated_%"]).round(3)
+
+sample = sample_alerts(scored)
+print(f"Sample: {sample['_alert_key'].nunique():,} alerts / {len(sample):,} records")
+
+# A) Global at ALERT level (1 row per alert) – the cleanest Global test
+alerts = alert_level_table(sample)
+print(f"Alerts whose records carry conflicting Global labels: {(alerts['n_distinct_true'] > 1).mean():.1%} (true label = most severe)")
+_ = evaluate(alerts, "global")
+print("95% interval (resampling alerts):"); display(bootstrap_ci(alerts.reset_index(), "global", group="_alert_key"))
+
+# B) Global and Local at RECORD level (all records of the sampled alerts)
+for v in VIEWS:
+    _ = evaluate(sample, v)
+    print(f"{v}: 95% interval (resampling alerts):"); display(bootstrap_ci(sample.reset_index(drop=True), v))
+
+# C) Worst misses at alert level
+display(alerts.assign(sev=alerts["complexity_global"].map(ORD) - alerts["TRUE_global"].map(ORD)).query("sev != 0")
+        .sort_values("sev").head(25)[["n_records", "TRUE_global", "complexity_global", "sev", "confidence_global", "reason_global"]])
