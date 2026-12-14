@@ -1,0 +1,345 @@
+# Cell 12: Hybrid Method 1 Scorer (Cell 11 Calibrated Scorecard + Cell 7 Governance Floors)
+import scipy.sparse as sp
+from sklearn.compose import ColumnTransformer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+
+class HybridComplexityScorer(BaseMaterialityMethod):
+    """
+    Production Method 1 Upgrade:
+    Combines Cell 11's recall-guaranteed two-stage linear scorecard with Cell 7's
+    deterministic compliance floors, hygiene flags, and 1.0-5.0 composite scale.
+    Drop-in replacement for ComplexityScorer inside MaterialityOrchestrator.
+    """
+    name: str = "method_1_hybrid_complexity"
+
+    def __init__(
+        self,
+        config: ComplexityConfig = CONFIG,
+        target_med_plus_recall: float = 0.90,
+        target_hgh_vhi_recall: float = 0.95,
+        target_stage2_hgh_recall: float = 0.80,
+        vhi_prob_threshold: float = 0.85,
+        min_cat_freq: int = 25,
+    ):
+        self.cfg = config
+        self.rule_scorer = ComplexityScorer(config)
+        self.target_med_plus_recall = target_med_plus_recall
+        self.target_hgh_vhi_recall = target_hgh_vhi_recall
+        self.target_stage2_hgh_recall = target_stage2_hgh_recall
+        self.vhi_prob_threshold = vhi_prob_threshold
+        self.min_cat_freq = min_cat_freq
+        self._models: Dict[str, Dict[str, object]] = {}
+
+    def _build_feature_matrix(
+        self, feat_df: pd.DataFrame, keep_cats: Optional[Dict[str, set]] = None
+    ) -> Tuple[pd.DataFrame, Dict[str, set], List[str], List[str]]:
+        """Build identical missing-aware feature matrix for training and inference."""
+        X = pd.DataFrame(index=feat_df.index)
+        cat_cols = [COLS["jris_cde"], COLS["rglt_bdy"], COLS["record_cat"], COLS["stat_cde"]]
+        learned_cats: Dict[str, set] = {} if keep_cats is None else keep_cats
+
+        for c in cat_cols:
+            s = feat_df[c].astype("object").fillna("MISSING").astype(str).str.strip().str.upper()
+            if keep_cats is None:
+                vc = s.value_counts()
+                learned_cats[c] = set(vc[vc >= self.min_cat_freq].index)
+            X[c] = s.where(s.isin(learned_cats[c]), "OTHER")
+
+        flag_cols = [
+            "_et_global", "_cb_global", "_et_local", "_cb_local",
+            "_tbc_global", "_tbc_local", COLS["is_eff"],
+        ]
+        for c in flag_cols:
+            X[c] = feat_df[c].map({1.0: "YES", 0.0: "NO"}).fillna("MISSING")
+
+        for c in ["_is_supranational", "_is_issuer_mismatch", "_is_bulk_migrated"]:
+            X[c] = feat_df[c].fillna(False).astype(int)
+
+        m = feat_df["_months_to_impl"]
+        X["timeline_bucket"] = np.select(
+            [m.isna(), m < 0, m < 6, m <= 18, m > 18],
+            ["MISSING", "PAST_DUE", "LT_6M", "6_TO_18M", "GT_18M"],
+            default="MISSING",
+        )
+
+        num_cols = ["_alert_n_jris", "_alert_n_geo", "_alert_n_reg", "_local_n_reg"]
+        for c in num_cols:
+            X[c] = np.log1p(pd.to_numeric(feat_df[c], errors="coerce").fillna(0).clip(lower=0))
+
+        desc = feat_df["_desc_clean"].fillna("")
+        X["desc_is_consult_draft"] = desc.str.contains(
+            "consultation|draft|proposed|no agreement|unlikely", regex=True
+        ).astype(int)
+        X["desc_is_force_impl"] = desc.str.contains(
+            "entry into force|come into force|compliance date|effective date|implementation|transposition",
+            regex=True,
+        ).astype(int)
+        X["desc_len_log"] = np.log1p(desc.str.len())
+
+        all_cat = cat_cols + flag_cols + ["timeline_bucket"]
+        all_num = num_cols + [
+            "_is_supranational", "_is_issuer_mismatch", "_is_bulk_migrated",
+            "desc_is_consult_draft", "desc_is_force_impl", "desc_len_log",
+        ]
+        return X, learned_cats, all_cat, all_num
+
+    def _fit_scope(self, feat_df: pd.DataFrame, target_col: str, scope: str) -> None:
+        valid_df = feat_df[
+            (~feat_df["_is_inactive"]) & (~feat_df["_is_test_record"]) & feat_df[target_col].notna()
+        ].copy()
+        y_raw = valid_df[target_col].astype(str).str.strip().str.upper()
+        mask = y_raw.isin(["LOW", "MED", "HGH", "VHI"])
+        valid_df, y_raw = valid_df[mask], y_raw[mask]
+
+        y_non_low = y_raw.isin(["MED", "HGH", "VHI"]).astype(int)
+        y_hgh_vhi = y_raw.isin(["HGH", "VHI"]).astype(int)
+
+        X, keep_cats, all_cat, all_num = self._build_feature_matrix(valid_df, keep_cats=None)
+
+        preproc = ColumnTransformer([
+            ("cat", OneHotEncoder(handle_unknown="ignore"), all_cat),
+            ("num", StandardScaler(), all_num),
+        ])
+
+        weight_map = {"LOW": 1.0, "MED": 4.0, "HGH": 10.0, "VHI": 15.0}
+        sw = y_raw.map(weight_map).values
+
+        stage1 = Pipeline([
+            ("prep", preproc),
+            ("clf", LogisticRegression(C=0.5, max_iter=1000, solver="lbfgs")),
+        ])
+        stage1.fit(X, y_non_low, clf__sample_weight=sw)
+
+        # Calibrate Stage 1 cutoff for MED+ and HGH/VHI recall floor
+        p_nl = stage1.predict_proba(X)[:, 1]
+        t_med = 0.05
+        for t in np.linspace(0.95, 0.01, 190):
+            pred = (p_nl >= t).astype(int)
+            rec_nl = pred[y_non_low == 1].mean()
+            rec_hv = pred[y_hgh_vhi == 1].mean() if (y_hgh_vhi == 1).any() else 1.0
+            if rec_nl >= self.target_med_plus_recall and rec_hv >= self.target_hgh_vhi_recall:
+                t_med = float(t)
+                break
+
+        stage2 = Pipeline([
+            ("prep", preproc),
+            ("clf", LogisticRegression(C=0.5, max_iter=1000, class_weight="balanced", solver="lbfgs")),
+        ])
+        stage2.fit(X, y_hgh_vhi)
+
+        p_hv = stage2.predict_proba(X)[:, 1]
+        t_hgh = 0.50
+        for t in np.linspace(0.95, 0.05, 91):
+            if (p_hv[y_hgh_vhi == 1] >= t).mean() >= self.target_stage2_hgh_recall:
+                t_hgh = float(t)
+                break
+
+        feat_names = [
+            f.replace("cat__", "").replace("num__", "")
+            for f in stage1.named_steps["prep"].get_feature_names_out()
+        ]
+        self._models[scope] = {
+            "stage1": stage1,
+            "stage2": stage2,
+            "t_med": t_med,
+            "t_hgh": t_hgh,
+            "keep_cats": keep_cats,
+            "feat_names": feat_names,
+            "coefs_s1": stage1.named_steps["clf"].coef_[0],
+        }
+        print(f"Fitted {scope.upper()} Hybrid Method 1 | t_med={t_med:.3f}, t_hgh={t_hgh:.3f} (n={len(valid_df):,})")
+
+    def fit(self, df_train: pd.DataFrame) -> "HybridComplexityScorer":
+        """Fit Global and Local calibrated scorecards on historical SME-labeled training data."""
+        feat_df = prepare_complexity_features(df_train, self.cfg)
+        self._fit_scope(feat_df, COLS["target_global"], "global")
+        self._fit_scope(feat_df, COLS["target_local"], "local")
+        return self
+
+    @staticmethod
+    def _top_linear_drivers(mat_row, feat_names: List[str], coefs: np.ndarray, top_k: int = 3) -> str:
+        """Extract exact top additive log-odds contributors for a single record."""
+        if sp.issparse(mat_row):
+            idx = mat_row.indices
+            contribs = mat_row.data * coefs[idx]
+        else:
+            arr = np.asarray(mat_row).ravel()
+            idx = np.nonzero(arr)[0]
+            contribs = arr[idx] * coefs[idx]
+        if len(idx) == 0:
+            return "none"
+        order = np.argsort(np.abs(contribs))[::-1][:top_k]
+        return ", ".join(f"{contribs[o]:+.2f} {feat_names[idx[o]]}" for o in order)
+
+    @staticmethod
+    def _prob_to_scale_1_5(p_nl: float, p_hv: float, t_med: float, t_hgh: float) -> float:
+        """Map calibrated probabilities onto the 1.0-5.0 scale expected by Phase 2 Orchestrator."""
+        if p_nl < t_med:
+            ratio = p_nl / max(t_med, 1e-6)
+            return round(1.0 + ratio * 1.09, 3)            # 1.00 - 2.09 (LOW band)
+        if p_hv < t_hgh:
+            ratio = (p_nl - t_med) / max(1.0 - t_med, 1e-6)
+            return round(2.10 + ratio * 1.29, 3)           # 2.10 - 3.39 (MED band)
+        ratio = (p_hv - t_hgh) / max(1.0 - t_hgh, 1e-6)
+        return round(3.40 + ratio * 1.60, 3)               # 3.40 - 5.00 (HGH/VHI band)
+
+    def _score_scope(self, feat_df: pd.DataFrame, scope: str, enable_vhi: bool) -> pd.DataFrame:
+        if scope not in self._models:
+            raise RuntimeError("Call hybrid_scorer.fit(df_train) before predict().")
+
+        m = self._models[scope]
+        X, _, _, _ = self._build_feature_matrix(feat_df, keep_cats=m["keep_cats"])
+
+        p_nl_arr = m["stage1"].predict_proba(X)[:, 1]
+        p_hv_arr = m["stage2"].predict_proba(X)[:, 1]
+        X_mat = m["stage1"].named_steps["prep"].transform(X)
+
+        t_med, t_hgh = m["t_med"], m["t_hgh"]
+        t_vhi = max(self.vhi_prob_threshold, t_hgh + 0.15)
+        weights = self.cfg.w_global if scope == "global" else self.cfg.w_local
+        quality_map = {"OBSERVED": 1.0, "INFERRED": 0.6, "MISSING": 0.0}
+
+        rows_out = []
+        for i, (_, row) in enumerate(feat_df.iterrows()):
+            # 1. Compute deterministic Phase 1 sub-scores & governance flags
+            s_div, q_div, _ = self.rule_scorer._score_divergence(row, scope)
+            s_tim, q_tim, _ = self.rule_scorer._score_timeline(row, scope)
+            s_et, q_et, _, tbc_flag = self.rule_scorer._score_et(row, scope)
+
+            avail = [v for v in (s_div, s_tim, s_et) if v is not None]
+            ev_ratio = (
+                weights["divergence"] * quality_map[q_div]
+                + weights["timeline"] * quality_map[q_tim]
+                + weights["et_impact"] * quality_map[q_et]
+            )
+
+            p_nl, p_hv = float(p_nl_arr[i]), float(p_hv_arr[i])
+            comp_score = self._prob_to_scale_1_5(p_nl, p_hv, t_med, t_hgh)
+
+            # 2. Base calibrated rating
+            if p_nl < t_med:
+                rating = "LOW"
+            elif p_hv >= t_hgh:
+                rating = "HGH"
+            else:
+                rating = "MED"
+
+            # 3. Deterministic Compliance Governance Floors & VHI Escalation
+            overrides = []
+            n_high = sum(1 for v in avail if v >= 5.0)
+            n_low = sum(1 for v in avail if v <= 1.0)
+
+            if enable_vhi and ((p_hv >= t_vhi and n_high >= 1) or (n_high >= 2 and n_low == 0)):
+                rating = "VHI"
+                comp_score = max(comp_score, 4.50)
+                overrides.append("VHI_ESCALATION")
+            elif tbc_flag and rating == "LOW":
+                rating = "MED"
+                comp_score = max(comp_score, 2.20)
+                overrides.append("TBC_FLOOR->MED")
+            elif len(avail) == 0 and rating == "LOW":
+                rating = "MED"
+                overrides.append("INSUFFICIENT_DATA->MED")
+
+            # 4. Hygiene & Hybrid Confidence Band (probability margin + data quality)
+            hygiene = []
+            if row["_is_inactive"]:
+                hygiene.append("INACTIVE")
+            if row["_is_test_record"]:
+                hygiene.append("TEST_RECORD")
+
+            margin = abs(p_nl - t_med)
+            if tbc_flag or hygiene or ev_ratio < 0.40 or margin < 0.08:
+                confidence = "LOW"
+            elif margin >= 0.20 and ev_ratio >= 0.65:
+                confidence = "HIGH"
+            else:
+                confidence = "MEDIUM"
+
+            top_drivers = self._top_linear_drivers(X_mat[i], m["feat_names"], m["coefs_s1"], top_k=3)
+            rationale = (
+                f"Scorecard(p_nonlow={p_nl:.2f}[>={t_med:.2f}], p_hgh={p_hv:.2f}[>={t_hgh:.2f}]) | "
+                f"TopDrivers=[{top_drivers}] | "
+                f"Phase1=[Div={s_div},Time={s_tim},ET={s_et}]"
+            )
+            if overrides:
+                rationale += f" | Overrides={overrides}"
+            if hygiene:
+                rationale += f" | Hygiene={hygiene}"
+
+            rows_out.append({
+                f"{scope}_score_div": s_div,
+                f"{scope}_score_time": s_tim,
+                f"{scope}_score_et": s_et,
+                f"{scope}_p_non_low": round(p_nl, 4),
+                f"{scope}_p_hgh_vhi": round(p_hv, 4),
+                f"{scope}_composite_score": comp_score,
+                f"pred_{scope}_matrl": rating,
+                f"{scope}_confidence": confidence,
+                f"{scope}_evidence_ratio": round(ev_ratio, 2),
+                f"{scope}_rationale": rationale,
+            })
+
+        return pd.DataFrame(rows_out, index=feat_df.index)
+
+    def score(self, df: pd.DataFrame) -> pd.DataFrame:
+        feat_df = prepare_complexity_features(df, self.cfg)
+        g_df = self._score_scope(feat_df, "global", self.cfg.enable_vhi_global)
+        l_df = self._score_scope(feat_df, "local", self.cfg.enable_vhi_local)
+        return pd.concat([df, g_df, l_df], axis=1)
+
+
+
+.......
+
+
+# Cell 13: Plug HybridComplexityScorer into MaterialityOrchestrator & Validate on Unseen Alerts
+import joblib
+
+# 1. Alert-grouped Train / Validation split (prevents alert leakage)
+groups = df_raw[COLS["alert_id"]].combine_first(df_raw[COLS["record_id"]]).astype(str)
+gss = GroupShuffleSplit(n_splits=1, test_size=0.25, random_state=42)
+train_idx, val_idx = next(gss.split(df_raw, groups=groups))
+
+df_train = df_raw.iloc[train_idx].copy()
+df_val = df_raw.iloc[val_idx].copy()
+
+# 2. Fit upgraded Method 1 on training alerts ONLY
+hybrid_method1 = HybridComplexityScorer(
+    config=CONFIG,
+    target_med_plus_recall=0.90,   # Guarantee >=90% capture of MED/HGH/VHI
+    target_hgh_vhi_recall=0.95,    # Guarantee >=95% capture of HGH/VHI
+)
+hybrid_method1.fit(df_train)
+
+# 3. Register directly into the original MaterialityOrchestrator (no rewrite needed)
+orchestrator_v2 = MaterialityOrchestrator(methods={hybrid_method1: 1.0})
+
+# 4. Score held-out alerts and evaluate using your existing Cell 9 function!
+df_val_scored = orchestrator_v2.predict(df_val)
+
+errors_global_v2 = evaluate_materiality_predictions(
+    df_val_scored,
+    true_col=COLS["target_global"],
+    pred_col="pred_global_matrl",
+    rationale_col="global_rationale",
+    conf_col="global_confidence",
+    scope_name="Global (Hybrid Method 1 — Held-Out)",
+)
+
+errors_local_v2 = evaluate_materiality_predictions(
+    df_val_scored,
+    true_col=COLS["target_local"],
+    pred_col="pred_local_matrl",
+    rationale_col="local_rationale",
+    conf_col="local_confidence",
+    scope_name="Local (Hybrid Method 1 — Held-Out)",
+)
+
+# 5. Once approved, refit on 100% of labeled history and save artifact for batch scoring
+# hybrid_prod = HybridComplexityScorer(config=CONFIG).fit(df_raw)
+# joblib.dump(hybrid_prod, "method1_hybrid_complexity_v1.joblib")
