@@ -397,3 +397,49 @@ for v in VIEWS:
 # C) Worst misses at alert level
 display(alerts.assign(sev=alerts["complexity_global"].map(ORD) - alerts["TRUE_global"].map(ORD)).query("sev != 0")
         .sort_values("sev").head(25)[["n_records", "TRUE_global", "complexity_global", "sev", "confidence_global", "reason_global"]])
+
+
+##########
+
+
+# Cell 16 – Does ANY input carry signal? AUC, lift tables and label drift (run after Cell 7; uses full labelled data)
+from sklearn.metrics import roc_auc_score
+
+def signal_report(s, view, targets=("Medium", "High")):
+    f = s[s[f"TRUE_{view}"].notna()].copy()
+    y = f[f"TRUE_{view}"].map(ORD)
+    f["_foreign_i"] = f["_foreign"].astype(float); f["_active"] = f[COL["is_active"]]
+    feats = {"divergence score": f"div_{view}", "timeline score": f"tl_{view}", "ET score": f"et_{view}", "AVERAGE (final)": f"avg_{view}",
+             "n jurisdictions in alert": "_n_jur", "foreign regulator": "_foreign_i", "ET flag": "_et", "cross-border flag": "_cb",
+             "months to implement": "_months", "is_actv_ind": "_active"}
+    rows = []
+    for thr in targets:
+        t = (y >= ORD[thr]).astype(int)
+        for name, col in feats.items():
+            x = f[col]; m = x.notna()
+            ok = m.sum() >= 30 and t[m].nunique() == 2 and x[m].nunique() > 1
+            rows.append({"view": view, "target": f"{thr} or higher", "feature": name, "n_with_value": int(m.sum()), "coverage_%": round(100 * m.mean(), 1),
+                         "base_rate_%": round(100 * t[m].mean(), 2), "AUC": round(roc_auc_score(t[m], x[m]), 3) if ok else np.nan})
+    return pd.DataFrame(rows)
+
+def lift_table(s, view, col, thr="Medium"):
+    f = s[s[f"TRUE_{view}"].notna()]
+    t = (f[f"TRUE_{view}"].map(ORD) >= ORD[thr])
+    g = t.groupby(f[col].fillna(-1).map(lambda v: "NA" if v == -1 else f"{v:g}")).agg(["size", "mean"])
+    return g.rename(columns={"size": "n", "mean": f"share {thr}+"}).round(3)
+
+for v in VIEWS:
+    print(f"\n===== {v.upper()}: AUC of each input vs 'Medium or higher' / 'High or higher' (0.5 = no signal, <0.5 = inverted) =====")
+    display(signal_report(scored, v))
+    for col in [f"div_{v}", f"tl_{v}", f"et_{v}"]:
+        print(f"Share of records labelled Medium+ by {col}:"); display(lift_table(scored, v, col).T)
+
+# Label drift: is the label mix stable over time / record order? (early bulk-loaded records may be labelled differently)
+t = scored.assign(year=scored[COL["created_dtm"]].dt.year)
+for v in VIEWS:
+    mix = pd.crosstab(t["year"], t[f"TRUE_{v}"], normalize="index").reindex(columns=ORDER).fillna(0).round(3)
+    mix["n"] = t.groupby("year").size()
+    print(f"\n{v.upper()} label mix by created year:"); display(mix)
+    print(f"{v.upper()} label mix by jurisdiction (top 10 by size):")
+    jm = pd.crosstab(t[COL["jurisdiction"]], t[f"TRUE_{v}"], normalize="index").reindex(columns=ORDER).fillna(0).round(3)
+    jm["n"] = t.groupby(COL["jurisdiction"]).size(); display(jm.sort_values("n", ascending=False).head(10))
