@@ -443,3 +443,74 @@ for v in VIEWS:
     print(f"{v.upper()} label mix by jurisdiction (top 10 by size):")
     jm = pd.crosstab(t[COL["jurisdiction"]], t[f"TRUE_{v}"], normalize="index").reindex(columns=ORDER).fillna(0).round(3)
     jm["n"] = t.groupby(COL["jurisdiction"]).size(); display(jm.sort_values("n", ascending=False).head(10))
+
+
+
+
+### Role
+Act as a Senior Data Scientist and Regulatory Risk Analytics Architect specializing in banking compliance. Your task is to design, justify, and code a production-ready analytical solution to predict the **Materiality Rating** of regulatory records.
+
+---
+
+### Business Context & Current Scope
+* **Broader Objective:** Predict the Materiality Rating (`Very High`,`High`, `Medium`, or `Low`) of incoming regulatory records to quantify their importance to the bank. In the full framework, materiality can exist at both **Global** and **Local** levels.
+* **Current Scope (Phase 1):** Focus exclusively on the **Complexity** component. For this phase, treat the predicted **Complexity rating** as the final **Materiality rating** (`High` / `Medium` / `Low`). Design the architecture so it can later expand to include Global/Local dimensions and other materiality components without a rewrite. But materiality rating can be Very High also. Based on the solution if you can generate both Global and Local Materiality Rating then it will be great.
+
+---
+
+### Inputs Provided
+I am providing three inputs below / as attachments:
+1. **Conceptual Process Document (`File 1`):** Our team's initial thinking on how materiality and complexity should be assessed. It is conceptual—you need to translate it into a concrete technical approach.
+2. **Complexity Field Definitions (`File 2`):** The specific data fields/features available to predict Complexity.
+3. **Data Snippet:** A sample preview of the dataset structure. *(Note: I hold the full dataset and a labeled validation set locally, so all code you write must be modular enough to run directly on my full CSV/Excel file.)* *Also all the fields are not available for all the records.*
+
+---
+
+### Required Workflow & Deliverables
+Think through the problem carefully before writing code. Structure your response into the following sequential stages, providing **clean, cell-by-cell Python code formatted for a Jupyter Notebook** for every analytical step:
+
+#### 1. Solution Architecture & Feasibility Assessment
+* Review `File 1` and `File 2` and recommend the best technical approach (e.g., deterministic rule-based scoring matrix, weighted scorecard, NLP/text heuristics + rules, or supervised ML).
+* Justify why this approach fits banking regulatory compliance (prioritizing **explainability, auditability, and ease of governance** alongside accuracy).
+* Flag any gaps, ambiguities, or missing data assumptions before finalizing the logic.
+
+#### 2. Exploratory Data Analysis (EDA)
+* Provide Jupyter Notebook code to inspect the dataset: schema, missing values, class distribution (`High`/`Medium`/`Low`), cardinality of categorical fields, text lengths (if free-text fields exist), and correlation/association between `File 2` features and Complexity.
+* List the specific data signals and edge cases I should look for when I run this EDA on my full dataset.
+
+#### 3. Complexity Scoring Logic & Rationale
+* Define the explicit scoring logic using ONLY the fields available in `File 2` and the data snippet.
+* Provide a clear decision table or weighted scoring rubric specifying:
+  * **Exact conditions/thresholds** that trigger `Very High`, `High`,`Medium`, or `Low`.
+  * **Rationale** explaining *why* each condition drives higher or lower complexity.
+  * **Tie-breaking and missing-value rules** (how the logic behaves if a key field is blank or ambiguous).
+
+#### 4. End-to-End Implementation (Jupyter Notebook Code)
+* Write clean, well-commented, modular Python code organized by Notebook cell (e.g., `# Cell 1: Imports & Config`, `# Cell 2: Data Loading & Preprocessing`, `# Cell 3: Scoring Engine`, etc.).
+* Include a **reason/explanation column** in the output dataframe that logs *why* each record received its predicted rating.
+
+#### 5. Sample Testing & Validation Pipeline
+* **Synthetic Sanity Test:** Create a small, realistic mock dataset (10–15 rows covering clear cases and edge cases) based on my snippet, run your scoring logic on it, and display the predicted ratings alongside the rationale.
+* **Validation Code for My Actual Data:** Provide evaluation code I can run against my ground-truth validation labels, outputting:
+  * Overall Accuracy, Precision, Recall, and Macro-F1 per class (`High`/`Medium`/`Low`).
+  * Confusion Matrix (to highlight critical errors like misclassifying `High` as `Low`).
+  * Error-inspection code that filters and displays the top misclassified records.
+
+#### 6. Optimization & Improvement Roadmap
+* Based on the logic and typical failure modes, explain **which specific components, weights, thresholds, or feature transformations** can be adjusted to improve performance once I run the validation test.
+* Separate quick wins (threshold tuning, keyword/rule refinement) from Phase 2 upgrades (incorporating Global/Local overrides, ML/LLM feature extraction, or human-in-the-loop calibration).
+
+---
+
+### Guardrails
+* Do **not** invent column names that are not present in `File 2` or the data snippet. If exact column names are unclear, use clearly labeled placeholder constants at the top of the notebook so I can map them easily.
+* Prioritize transparent, auditable logic over black-box complexity.
+* Keep code compatible with standard Python data science libraries (`pandas`, `numpy`, `scikit-learn`, `matplotlib`/`seaborn`).
+
+File 1 and File 2 are combined here: solution design
+Data snippet : Data.pdf
+EDA is also attached as image.
+---
+
+
+
