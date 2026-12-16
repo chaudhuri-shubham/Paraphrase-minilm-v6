@@ -1,3 +1,19 @@
+
+    d["_is_globl"] = d["_jur"].eq(cfg["globl_jur_code"]).fillna(False).astype(bool)
+    d["_jur"] = d["_jur"].mask(d["_is_globl"])        # GLOBL is not counted as an ordinary jurisdiction
+    d["_globl_g"] = d.groupby("_alert_key")["_is_globl"].transform("max").astype(bool)
+
+.mmmkk
+
+    flag = (d["_globl_g"] if view == "global" else d["_is_globl"]).to_numpy()
+    s = np.where(flag, cfg["div_score_globl"], s)
+    r = np.where(flag, "jurisdiction GLOBL: applicable to global location", r)
+
+
+
+
+...........
+
 # Cell 12: Hybrid Method 1 Scorer (Cell 11 Calibrated Scorecard + Cell 7 Governance Floors)
 import scipy.sparse as sp
 from sklearn.compose import ColumnTransformer
