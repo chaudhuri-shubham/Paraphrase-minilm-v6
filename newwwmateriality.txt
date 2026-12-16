@@ -514,3 +514,53 @@ EDA is also attached as image.
 
 
 
+# Cell 17 – Recalibrate weights and cut-offs to the real label mix (run after Cell 16)
+# Idea: AUC > 0.5 means the scores RANK records correctly; the cut-offs just sit in the wrong place for a 90% Low label mix.
+# 1) weights ∝ (AUC − 0.5) of each driver for "Medium or higher"; 2) cut-offs = quantiles that reproduce the true label shares.
+# Fit on 70% of alerts, report on the other 30% (split by alert, so no leakage).
+def calibrate(s, view, cfg=CFG, min_edge_gap=0.01, seed=SEED if "SEED" in globals() else 42):
+    f = s[s[f"TRUE_{view}"].notna()].reset_index(drop=True)
+    tr, te = next(GroupShuffleSplit(1, test_size=0.3, random_state=seed).split(f, groups=f["_alert_key"]))
+    y = f[f"TRUE_{view}"].map(ORD); S = f[[f"div_{view}", f"tl_{view}", f"et_{view}"]].set_axis(["divergence", "timeline", "et_impact"], axis=1)
+    # 1) weights from AUC on the training part (only drivers that rank better than chance get weight)
+    t = (y.iloc[tr] >= ORD["Medium"]).astype(int); auc = {}
+    for k in S.columns:
+        x = S[k].iloc[tr]; m = x.notna()
+        auc[k] = roc_auc_score(t[m], x[m]) if m.sum() >= 30 and t[m].nunique() == 2 and x[m].nunique() > 1 else 0.5
+    raw = pd.Series({k: max(v - 0.5, 0) for k, v in auc.items()})
+    w = (raw / raw.sum()).round(2).to_dict() if raw.sum() > 0 else dict(cfg["weights"])
+    w = {k: max(v, 0.05) for k, v in w.items()}; tot = sum(w.values()); w = {k: round(v / tot, 3) for k, v in w.items()}
+    # 2) cut-offs = quantiles of the training average that reproduce the true label shares
+    avg_tr = combine_scores(S.iloc[tr], w, cfg)["avg"]
+    share = y.iloc[tr].value_counts(normalize=True).reindex(range(4)).fillna(0)
+    cum = share.cumsum().values                      # P(Low), P(<=Medium), P(<=High)
+    a = avg_tr.dropna().to_numpy(); cand = np.unique(np.append(a, a.max() + 0.01))     # a record is rated at/above an edge when avg >= edge
+    q = lambda p: float(cand[np.argmin([abs((a < c).mean() - p) for c in cand])])     # edge whose "share below" is closest to the true share
+    e_med, e_high = q(cum[0]), q(cum[1])
+    e_vh = q(cum[2]) if share[3] > 0 else 5.0001     # no Very High in the labels → never predict it
+    e_high = max(e_high, e_med + min_edge_gap); e_vh = max(e_vh, e_high + min_edge_gap)
+    new_cfg = {**cfg, "weights": w, "band_edges": {"Medium": e_med, "High": e_high, "Very High": e_vh}}
+    # evaluate on hold-out vs original settings vs "always Low"
+    out = {}
+    for name, c in [("original", cfg), ("recalibrated", new_cfg)]:
+        r = combine_scores(S.iloc[te], c["weights"], c)["rating"]
+        out[name] = summary_metrics(f[f"TRUE_{view}"].iloc[te], r)
+        out[name]["pred Low/Med/High/VH %"] = "/".join(f"{100 * (r == l).mean():.0f}" for l in ORDER)
+    base = (f[f"TRUE_{view}"].iloc[te] == "Low").mean()
+    print(f"\n=== {view.upper()} | driver AUC (train, Medium+): " + ", ".join(f"{k}={v:.3f}" for k, v in auc.items()))
+    print("new weights:", w, "| new band_edges:", {k: round(v, 3) for k, v in new_cfg["band_edges"].items()})
+    print(f"true label share in hold-out  (Low/Med/High/VH %): " + "/".join(f"{100 * (f[f'TRUE_{view}'].iloc[te] == l).mean():.0f}" for l in ORDER) + f"   | 'always Low' accuracy = {base:.3f}")
+    display(pd.DataFrame(out).T[["accuracy", "macro_f1", "QWK", "within_1_level", "under_rated_%", "High/VH→Low_%", "pred Low/Med/High/VH %"]])
+    return new_cfg, f.iloc[te]
+
+NEW_CFG = {}
+for v in VIEWS:
+    NEW_CFG[v], hold = calibrate(scored, v)
+    c = NEW_CFG[v]; r = combine_scores(hold[[f"div_{v}", f"tl_{v}", f"et_{v}"]].set_axis(["divergence", "timeline", "et_impact"], axis=1), c["weights"], c)["rating"]
+    print(f"{v} hold-out confusion matrix (rows = true, columns = predicted):")
+    display(pd.crosstab(hold[f"TRUE_{v}"], r).reindex(index=ORDER, columns=ORDER, fill_value=0))
+# If hold-out QWK clearly improves, copy NEW_CFG[v]["weights"] and ["band_edges"] into CFG (Global and Local can differ; CFG currently holds one set,
+# so either adopt one set for both or run score_dataframe twice with the two configs).
+
+
+
